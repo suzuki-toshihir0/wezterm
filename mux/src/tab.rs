@@ -383,20 +383,31 @@ fn adjust_x_size(tree: &mut Tree, mut x_adjust: isize, cell_dimensions: &Termina
                         }
                     }
                     SplitDirection::Horizontal => {
-                        // x_adjust is negative
-                        if data.first.cols > 1 {
+                        // x_adjust is negative.
+                        // Only take cells from children that are above the
+                        // minimum size of their subtree; for a nested split
+                        // that minimum is larger than a single cell.
+                        let remaining = x_adjust;
+                        let (first_min, _) = compute_min_size(&mut *left);
+                        let (second_min, _) = compute_min_size(&mut *right);
+                        if data.first.cols > first_min {
                             adjust_x_size(&mut *left, -1, cell_dimensions);
                             data.first.cols -= 1;
                             data.first.pixel_width =
                                 data.first.cols.saturating_mul(cell_dimensions.pixel_width);
                             x_adjust += 1;
                         }
-                        if x_adjust < 0 && data.second.cols > 1 {
+                        if x_adjust < 0 && data.second.cols > second_min {
                             adjust_x_size(&mut *right, -1, cell_dimensions);
                             data.second.cols -= 1;
                             data.second.pixel_width =
                                 data.second.cols.saturating_mul(cell_dimensions.pixel_width);
                             x_adjust += 1;
+                        }
+                        if x_adjust == remaining {
+                            // No pane can shrink any further; stop rather than
+                            // looping forever. <https://github.com/wezterm/wezterm/issues/7765>
+                            return;
                         }
                     }
                 }
@@ -454,15 +465,21 @@ fn adjust_y_size(tree: &mut Tree, mut y_adjust: isize, cell_dimensions: &Termina
                         }
                     }
                     SplitDirection::Vertical => {
-                        // y_adjust is negative
-                        if data.first.rows > 1 {
+                        // y_adjust is negative.
+                        // Only take cells from children that are above the
+                        // minimum size of their subtree; for a nested split
+                        // that minimum is larger than a single cell.
+                        let remaining = y_adjust;
+                        let (_, first_min) = compute_min_size(&mut *left);
+                        let (_, second_min) = compute_min_size(&mut *right);
+                        if data.first.rows > first_min {
                             adjust_y_size(&mut *left, -1, cell_dimensions);
                             data.first.rows -= 1;
                             data.first.pixel_height =
                                 data.first.rows.saturating_mul(cell_dimensions.pixel_height);
                             y_adjust += 1;
                         }
-                        if y_adjust < 0 && data.second.rows > 1 {
+                        if y_adjust < 0 && data.second.rows > second_min {
                             adjust_y_size(&mut *right, -1, cell_dimensions);
                             data.second.rows -= 1;
                             data.second.pixel_height = data
@@ -470,6 +487,11 @@ fn adjust_y_size(tree: &mut Tree, mut y_adjust: isize, cell_dimensions: &Termina
                                 .rows
                                 .saturating_mul(cell_dimensions.pixel_height);
                             y_adjust += 1;
+                        }
+                        if y_adjust == remaining {
+                            // No pane can shrink any further; stop rather than
+                            // looping forever. <https://github.com/wezterm/wezterm/issues/7765>
+                            return;
                         }
                     }
                 }
@@ -2524,5 +2546,119 @@ mod test {
     #[test]
     fn tab_is_send_and_sync() {
         assert!(is_send_and_sync::<Tab>());
+    }
+
+    /// adjust_y_size must terminate even when the requested shrink cannot
+    /// be satisfied because every pane is already at its minimum height.
+    /// <https://github.com/wezterm/wezterm/issues/7765>
+    #[test]
+    fn adjust_y_size_terminates_when_tree_cannot_shrink() {
+        let min = TerminalSize {
+            rows: 1,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 25,
+            dpi: 96,
+        };
+        let mut tree = Tree::Node {
+            left: Box::new(Tree::Leaf(FakePane::new(1, min))),
+            right: Box::new(Tree::Leaf(FakePane::new(2, min))),
+            data: Some(SplitDirectionAndSize {
+                direction: SplitDirection::Vertical,
+                first: min,
+                second: min,
+            }),
+        };
+        adjust_y_size(&mut tree, -5, &cell_dimensions(&min));
+    }
+
+    /// Horizontal counterpart of
+    /// adjust_y_size_terminates_when_tree_cannot_shrink.
+    #[test]
+    fn adjust_x_size_terminates_when_tree_cannot_shrink() {
+        let min = TerminalSize {
+            rows: 24,
+            cols: 1,
+            pixel_width: 10,
+            pixel_height: 600,
+            dpi: 96,
+        };
+        let mut tree = Tree::Node {
+            left: Box::new(Tree::Leaf(FakePane::new(1, min))),
+            right: Box::new(Tree::Leaf(FakePane::new(2, min))),
+            data: Some(SplitDirectionAndSize {
+                direction: SplitDirection::Horizontal,
+                first: min,
+                second: min,
+            }),
+        };
+        adjust_x_size(&mut tree, -5, &cell_dimensions(&min));
+    }
+
+    /// Shrinking a tab with nested splits used to dead-lock even through
+    /// the public resize API: the per-node guards only checked for a single
+    /// cell, so a parent kept recursing into a child subtree that was
+    /// already at its minimum size.
+    /// <https://github.com/wezterm/wezterm/issues/7765>
+    #[test]
+    fn resize_with_nested_splits_terminates() {
+        let size = TerminalSize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 600,
+            dpi: 96,
+        };
+        let tab = Tab::new(&size);
+        tab.assign_pane(&FakePane::new(1, size));
+        // Three panes stacked vertically: splitting pane 0 twice yields
+        // a nested vertical split whose minimum height is 3.
+        for id in 2..=3 {
+            let vert = tab
+                .compute_split_size(
+                    0,
+                    SplitRequest {
+                        direction: SplitDirection::Vertical,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            tab.split_and_insert(
+                0,
+                SplitRequest {
+                    direction: SplitDirection::Vertical,
+                    ..Default::default()
+                },
+                FakePane::new(id, vert.second),
+            )
+            .unwrap();
+        }
+
+        // A moderate shrink, well above the overall minimum, used to hang
+        // once the distribution drove the nested subtree to its floor.
+        tab.resize(TerminalSize {
+            rows: 7,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 175,
+            dpi: 96,
+        });
+        // A degenerate shrink must terminate as well.
+        tab.resize(TerminalSize {
+            rows: 1,
+            cols: 80,
+            pixel_width: 800,
+            pixel_height: 25,
+            dpi: 96,
+        });
+        for pane in tab.iter_panes() {
+            assert!(pane.height >= 1);
+        }
+
+        // Growing back must leave every pane usable.
+        tab.resize(size);
+        for pane in tab.iter_panes() {
+            assert!(pane.height >= 1);
+        }
     }
 }
